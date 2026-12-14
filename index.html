@@ -1,0 +1,284 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Chesterfield Driving Game</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101820;color:white;font-family:Arial;overflow:hidden}
+#game{width:100vw;height:100dvh;display:block;touch-action:none}
+#top{position:absolute;top:10px;left:10px;right:10px;display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+select,button{background:#172b3b;color:white;border:1px solid #6b879b;border-radius:9px;padding:11px;font-size:14px}
+select{max-width:65vw}
+#status{position:absolute;top:65px;left:12px;font-size:12px;color:#d7e8ef;text-shadow:1px 1px 2px black}
+#speed{position:absolute;right:15px;bottom:130px;font-size:22px;font-weight:bold;text-shadow:1px 1px 3px black}
+#controls{position:absolute;bottom:20px;left:12px;right:12px;display:flex;justify-content:space-between;align-items:end}
+.group{display:flex;gap:10px}
+.drive{width:66px;height:66px;border-radius:50%;font-size:23px;background:#183b52;touch-action:none}
+.pedal{width:72px;height:72px;border-radius:16px;font-size:14px;font-weight:bold;background:#23543c;touch-action:none}
+#brake{background:#733434}
+#help{position:absolute;bottom:105px;left:14px;font-size:11px;color:#dbe7eb;text-shadow:1px 1px 2px black}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="top">
+<select id="streets"><option>Loading Chesterfield streets...</option></select>
+<button id="reload">Reload map</button>
+<button id="day">Day / Night</button>
+</div>
+<div id="status">Connecting to OpenStreetMap...</div>
+<div id="speed">0 MPH</div>
+<div id="help">Choose a street to start driving. Hold the controls to drive.</div>
+<div id="controls">
+ <div class="group">
+  <button class="drive" id="left">◀</button>
+  <button class="drive" id="right">▶</button>
+ </div>
+ <div class="group">
+  <button class="pedal" id="brake">BRAKE<br>REV</button>
+  <button class="pedal" id="gas">GAS</button>
+ </div>
+</div>
+<script>
+const canvas=document.getElementById("game");
+const ctx=canvas.getContext("2d");
+const selector=document.getElementById("streets");
+const statusBox=document.getElementById("status");
+const speedBox=document.getElementById("speed");
+
+let W=innerWidth,H=innerHeight;
+let roads=[],buildings=[],route=[],cumulative=[];
+let progress=0,lateral=0,speed=0,steering=0;
+let night=false,last=0,selectedName="";
+const centerLat=40.119,centerLon=-74.663;
+const scaleX=111320*Math.cos(centerLat*Math.PI/180);
+const scaleZ=111320;
+
+function resize(){
+ W=canvas.width=innerWidth*devicePixelRatio;
+ H=canvas.height=innerHeight*devicePixelRatio;
+ canvas.style.width=innerWidth+"px";
+ canvas.style.height=innerHeight+"px";
+ ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+ W=innerWidth;H=innerHeight;
+}
+addEventListener("resize",resize);resize();
+
+function local(node){
+ return {x:(node.lon-centerLon)*scaleX,z:(node.lat-centerLat)*scaleZ};
+}
+function distance(a,b){return Math.hypot(b.x-a.x,b.z-a.z)}
+function prepareRoute(points){
+ let c=[0];
+ for(let i=1;i<points.length;i++)c.push(c[i-1]+distance(points[i-1],points[i]));
+ return c;
+}
+function pointAt(d){
+ if(!route.length)return {x:0,z:0};
+ d=Math.max(0,Math.min(d,cumulative[cumulative.length-1]||0));
+ let i=1;
+ while(i<cumulative.length-1&&cumulative[i]<d)i++;
+ let a=route[i-1],b=route[i];
+ let span=cumulative[i]-cumulative[i-1];
+ let t=span?(d-cumulative[i-1])/span:0;
+ return {x:a.x+(b.x-a.x)*t,z:a.z+(b.z-a.z)*t};
+}
+function headingAt(d){
+ let a=pointAt(d),b=pointAt(Math.min(d+3,cumulative[cumulative.length-1]||d));
+ return Math.atan2(b.x-a.x,b.z-a.z);
+}
+function setRoute(road){
+ route=road.points;
+ cumulative=prepareRoute(route);
+ progress=0;lateral=0;speed=0;
+ selectedName=road.name;
+ statusBox.textContent="Driving on "+selectedName;
+ selector.value=road.id;
+}
+
+async function loadMap(){
+ statusBox.textContent="Loading real Chesterfield roads and buildings...";
+ selector.innerHTML="<option>Loading streets...</option>";
+ const query='[out:json][timeout:25];(way["highway"](40.103,-74.690,40.139,-74.635);way["building"](40.103,-74.690,40.139,-74.635););out body;>;out skel qt;';
+ const servers=[
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter"
+ ];
+ let data=null;
+ for(const server of servers){
+  try{
+   const response=await fetch(server,{method:"POST",body:"data="+encodeURIComponent(query)});
+   if(!response.ok)throw Error("Map server unavailable");
+   data=await response.json();break;
+  }catch(e){}
+ }
+ if(!data){
+  selector.innerHTML="<option>Map unavailable - tap Reload map</option>";
+  statusBox.textContent="Map connection failed. Check your internet and try Reload map.";
+  return;
+ }
+ const nodes=new Map();
+ for(const el of data.elements){
+  if(el.type==="node")nodes.set(el.id,{lat:el.lat,lon:el.lon});
+ }
+ roads=[];buildings=[];
+ for(const el of data.elements){
+  if(el.type!=="way"||!el.nodes)continue;
+  const pts=el.nodes.map(id=>nodes.get(id)).filter(Boolean).map(local);
+  if(pts.length<2)continue;
+  if(el.tags&&el.tags.highway){
+   roads.push({
+    id:String(el.id),
+    name:el.tags.name||("Unnamed road "+el.id),
+    points:pts,
+    width:el.tags.highway==="motorway"?10:7
+   });
+  }
+  if(el.tags&&el.tags.building){
+   let x=0,z=0;
+   for(const p of pts){x+=p.x;z+=p.z}
+   x/=pts.length;z/=pts.length;
+   let minX=Math.min(...pts.map(p=>p.x)),maxX=Math.max(...pts.map(p=>p.x));
+   let minZ=Math.min(...pts.map(p=>p.z)),maxZ=Math.max(...pts.map(p=>p.z));
+   buildings.push({x,z,w:Math.max(5,maxX-minX),d:Math.max(5,maxZ-minZ)});
+  }
+ }
+ roads.sort((a,b)=>a.name.localeCompare(b.name));
+ selector.innerHTML="";
+ const named=roads.filter(r=>r.name);
+ const unique=[...new Map(named.map(r=>[r.name,r])).values()];
+ unique.sort((a,b)=>a.name.localeCompare(b.name));
+ for(const road of unique){
+  const option=document.createElement("option");
+  option.value=road.id;option.textContent=road.name;
+  selector.appendChild(option);
+ }
+ if(!unique.length){
+  statusBox.textContent="No named streets were returned for this area.";
+  return;
+ }
+ setRoute(unique[0]);
+ statusBox.textContent="Map loaded: "+roads.length+" road sections and "+buildings.length+" buildings. Choose a street!";
+}
+selector.addEventListener("change",()=>{
+ const road=roads.find(r=>r.id===selector.value);
+ if(road)setRoute(road);
+});
+document.getElementById("reload").onclick=loadMap;
+document.getElementById("day").onclick=()=>night=!night;
+
+function project(x,z,height=0){
+ const p=pointAt(progress);
+ const angle=headingAt(progress);
+ const dx=x-(p.x+Math.cos(angle)*lateral);
+ const dz=z-(p.z-Math.sin(angle)*lateral);
+ const forward=dx*Math.sin(angle)+dz*Math.cos(angle);
+ const side=dx*Math.cos(angle)-dz*Math.sin(angle);
+ if(forward<1)return null;
+ const focal=H*.85;
+ const horizon=H*.37;
+ const depth=forward+5;
+ return {
+  x:W/2+side*focal/depth,
+  y:horizon+(1.7-height)*focal/depth,
+  ground:horizon+1.7*focal/depth,
+  depth
+ };
+}
+function polygon(points,color){
+ ctx.fillStyle=color;ctx.beginPath();
+ points.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+ ctx.closePath();ctx.fill();
+}
+function draw(){
+ const sky=night?"#101a2b":"#83c5ed";
+ ctx.fillStyle=sky;ctx.fillRect(0,0,W,H);
+ ctx.fillStyle=night?"#202c27":"#65944e";
+ ctx.fillRect(0,H*.37,W,H*.63);
+ const horizon=H*.37;
+ ctx.fillStyle=night?"#293039":"#777b80";
+ ctx.fillRect(0,horizon-2,W,4);
+
+ // Draw mapped roads
+ for(const road of roads){
+  for(let i=1;i<road.points.length;i++){
+   const a=road.points[i-1],b=road.points[i];
+   const pa=project(a.x,a.z),pb=project(b.x,b.z);
+   if(!pa||!pb||pa.depth>220||pb.depth>220)continue;
+   ctx.strokeStyle=road.id===selector.value?"#b4b7b8":"#54595b";
+   ctx.lineWidth=Math.max(1,road.width*H*.85/((pa.depth+pb.depth)/2));
+   ctx.beginPath();ctx.moveTo(pa.x,pa.y);ctx.lineTo(pb.x,pb.y);ctx.stroke();
+  }
+ }
+
+ // Draw buildings as simple 3D blocks using real building locations
+ const visible=buildings.map(b=>({b,p:project(b.x,b.z)}))
+ .filter(o=>o.p&&o.p.depth<190)
+ .sort((a,b)=>b.p.depth-a.p.depth);
+ for(const item of visible){
+  const b=item.b,p=item.p;
+  const w=Math.max(3,Math.min(75,b.w*H*.85/p.depth));
+  const d=Math.max(3,Math.min(75,b.d*H*.85/p.depth));
+  const height=Math.min(22,Math.max(5,w*.55));
+  const x=p.x-w/2,y=p.ground;
+  ctx.fillStyle=night?"#343b48":"#b9a58d";
+  ctx.fillRect(x,y-height,w,height);
+  ctx.fillStyle=night?"#222c38":"#806d5d";
+  ctx.fillRect(x-2,y-height,w+4,Math.max(2,height*.12));
+  ctx.fillStyle=night?"#e7c77b":"#d8e3e8";
+  ctx.fillRect(x+w*.2,y-height*.7,Math.max(2,w*.13),Math.max(2,height*.18));
+  ctx.fillRect(x+w*.65,y-height*.7,Math.max(2,w*.13),Math.max(2,height*.18));
+ }
+
+ // Road directly ahead
+ const p=pointAt(progress),angle=headingAt(progress);
+ for(let i=0;i<12;i++){
+  const d1=i*12+4,d2=(i+1)*12+4;
+  const a=pointAt(progress+d1),b=pointAt(progress+d2);
+  const a2=headingAt(progress+d1),b2=headingAt(progress+d2);
+  const half=3.5;
+  const l1=project(a.x-Math.cos(a2)*half,a.z+Math.sin(a2)*half);
+  const r1=project(a.x+Math.cos(a2)*half,a.z-Math.sin(a2)*half);
+  const l2=project(b.x-Math.cos(b2)*half,b.z+Math.sin(b2)*half);
+  const r2=project(b.x+Math.cos(b2)*half,b.z-Math.sin(b2)*half);
+  if(l1&&r1&&l2&&r2)polygon([l1,r1,r2,l2],"#55595d");
+ }
+ // Dashboard
+ ctx.fillStyle="#151b20";ctx.fillRect(0,H-35,W,35);
+ ctx.fillStyle="#344653";ctx.fillRect(W*.28,H-35,W*.44,35);
+ ctx.fillStyle="#a9c3cf";ctx.font="12px Arial";ctx.textAlign="center";
+ ctx.fillText("CHESTERFIELD • NEW JERSEY",W/2,H-13);
+}
+function frame(t){
+ const dt=Math.min(.05,(t-last)/1000||0);last=t;
+ speed+=((gas?26:0)-(brake?speed>0?50:0:0))*dt;
+ if(!gas&&!brake)speed*=Math.pow(.985,dt*60);
+ speed=Math.max(-8,Math.min(32,speed));
+ progress=Math.max(0,Math.min(
+  cumulative[cumulative.length-1]||0,
+  progress+speed*dt
+ ));
+ lateral+=steering*speed*dt*.25;
+ lateral=Math.max(-5,Math.min(5,lateral));
+ speedBox.textContent=Math.round(Math.abs(speed)*2.237)+" MPH";
+ draw();requestAnimationFrame(frame);
+}
+let gas=false,brake=false;
+function hold(id,callback){
+ const el=document.getElementById(id);
+ el.addEventListener("pointerdown",e=>{e.preventDefault();callback(true)});
+ ["pointerup","pointercancel","pointerleave"].forEach(ev=>
+  el.addEventListener(ev,()=>callback(false)));
+}
+hold("gas",v=>gas=v);
+hold("brake",v=>brake=v);
+hold("left",v=>steering=v?-1:0);
+hold("right",v=>steering=v?1:0);
+loadMap();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
